@@ -177,11 +177,10 @@ function doPost(e) {
 
     const now = new Date();
     const timestamp = Utilities.formatDate(now, 'Asia/Kolkata', 'dd/MM/yyyy HH:mm:ss');
-    const uniqueId = generateUniqueId(now);
 
-    const row = [
+    const rowWithoutId = [
       timestamp,
-      uniqueId,
+      '',
       extracted.supplierName || '',
       extracted.invoiceNumber || '',
       extracted.invoiceDate || '',
@@ -193,7 +192,7 @@ function doPost(e) {
       attachmentLink,
     ];
 
-    appendToExtractorSheet(row);
+    const uniqueId = appendToExtractorSheet(rowWithoutId, now);
 
     return jsonResponse({
       status: 'success',
@@ -220,10 +219,26 @@ function emptyExtraction() {
   };
 }
 
-function generateUniqueId(dateObj) {
-  const stamp = Utilities.formatDate(dateObj, 'Asia/Kolkata', 'yyyyMMddHHmmss');
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return 'INV-' + stamp + '-' + rand;
+function generateNextUniqueId(sheet, dateObj) {
+  const year = Utilities.formatDate(dateObj || new Date(), 'Asia/Kolkata', 'yyyy');
+  const prefix = 'RKD_' + year + '_B_A_';
+  const lastRow = sheet.getLastRow();
+  let maxNum = 0;
+
+  if (lastRow > 1) {
+    const idValues = sheet.getRange(2, 2, lastRow - 1, 1).getValues();
+    for (let i = 0; i < idValues.length; i++) {
+      const val = String(idValues[i][0] || '').trim();
+      if (val.indexOf(prefix) === 0) {
+        const num = parseInt(val.slice(prefix.length), 10);
+        if (!isNaN(num) && num > maxNum) {
+          maxNum = num;
+        }
+      }
+    }
+  }
+
+  return prefix + (maxNum + 1);
 }
 
 /**
@@ -478,9 +493,9 @@ function extractXmlText(node) {
 }
 
 /**
- * Appends a row to the Extractor tab safely using a script lock.
+ * Generates the next RKD_<Year>_B_A_<N> Unique ID and appends the row safely using a script lock.
  */
-function appendToExtractorSheet(rowValues) {
+function appendToExtractorSheet(rowValues, dateObj) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
@@ -489,7 +504,10 @@ function appendToExtractorSheet(rowValues) {
     if (!sheet) {
       throw new Error('Sheet tab not found: ' + CONFIG.SHEET_NAME);
     }
+    const uniqueId = generateNextUniqueId(sheet, dateObj);
+    rowValues[1] = uniqueId;
     sheet.appendRow(rowValues);
+    return uniqueId;
   } finally {
     lock.releaseLock();
   }
@@ -538,7 +556,7 @@ function testExtraction() {
   const now = new Date();
   appendToExtractorSheet([
     Utilities.formatDate(now, 'Asia/Kolkata', 'dd/MM/yyyy HH:mm:ss'),
-    generateUniqueId(now),
+    '',
     'TEST SUPPLIER',
     'TEST-001',
     '11-12-2026',
@@ -548,6 +566,6 @@ function testExtraction() {
     107616,
     'Test message from Apps Script',
     'https://drive.google.com/drive/folders/' + CONFIG.DRIVE_FOLDER_ID,
-  ]);
+  ], now);
   Logger.log('Test row added to ' + CONFIG.SHEET_NAME);
 }

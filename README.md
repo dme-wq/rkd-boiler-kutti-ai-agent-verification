@@ -6,7 +6,7 @@ Automatically extracts incoming WhatsApp messages and invoice attachments (**Ima
 | Col | Header | Source |
 |---|---|---|
 | A | `Timestamp` | IST timestamp (`dd/MM/yyyy HH:mm:ss`) |
-| B | `Unique ID` | Auto-generated (`INV-yyyyMMddHHmmss-XXXX`) |
+| B | `Unique ID` | Auto-incrementing (`RKD_2026_B_A_1`, `RKD_2026_B_A_2`, ...) |
 | C | `Supplier Name` | AI extracted (checks header, rubber stamp, & bank details) |
 | D | `Invoice Number` | AI extracted |
 | E | `Invoice Date` | AI extracted (`DD-MM-YYYY`) |
