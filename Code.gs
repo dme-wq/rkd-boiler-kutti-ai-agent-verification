@@ -1,10 +1,11 @@
 /**
- * WhatsApp (MayTAPI) -> Google Sheet & Google Drive Extractor
+ * WhatsApp (MayTAPI) -> Smart AI Invoice Extractor -> Google Sheet & Drive
  *
  * Receives incoming WhatsApp messages via MayTAPI webhook (doPost),
  * filters only messages from the allowed Indian number (9882830548),
- * saves any attachment to the target Google Drive folder, and appends
- * [Message, Attachment Link] to the "Extractor" tab in Google Sheets.
+ * saves any attachment (Image, PDF, Excel, CSV) to Google Drive,
+ * extracts structured invoice data using Gemini AI (including rubber stamps & handwritten bills),
+ * and appends the 11-column row to the "Extractor" tab in Google Sheets.
  */
 
 const CONFIG = {
@@ -18,8 +19,13 @@ const CONFIG = {
   MAYTAPI_TOKEN: '54f10e32-bdf4-49cd-a464-33dc87c7c001',
   MAYTAPI_PHONE_ID: '34244',
 
-  // Paste your deployed Apps Script Web App URL here before running setMaytapiWebhook()
-  WEB_APP_URL: 'PASTE_YOUR_DEPLOYED_WEB_APP_URL_HERE',
+  // Gemini AI configuration (set your key here in Apps Script or via Script Properties: GEMINI_API_KEY)
+  GEMINI_API_KEY: 'PASTE_YOUR_GEMINI_API_KEY_HERE',
+  GEMINI_PRIMARY_MODEL: 'gemini-2.5-pro',
+  GEMINI_FALLBACK_MODEL: 'gemini-2.5-flash',
+
+  // Deployed Apps Script Web App URL
+  WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbzJB_5-pzHMbo_QVwIX2i-X6c-Vp7UgVJeJRK2wcNHtyKn9QL5hfPNVtLXPFTG5854euA/exec',
 };
 
 const MIME_EXTENSIONS = {
@@ -44,13 +50,70 @@ const MIME_EXTENSIONS = {
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
 };
 
+const INVOICE_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    supplierName: { type: 'STRING', nullable: true },
+    invoiceNumber: { type: 'STRING', nullable: true },
+    invoiceDate: { type: 'STRING', nullable: true },
+    vehicleRegistrationNumber: { type: 'STRING', nullable: true },
+    quantityInKg: { type: 'NUMBER', nullable: true },
+    purchaseRatePerKg: { type: 'NUMBER', nullable: true },
+    totalInvoiceAmount: { type: 'NUMBER', nullable: true },
+  },
+  required: [
+    'supplierName',
+    'invoiceNumber',
+    'invoiceDate',
+    'vehicleRegistrationNumber',
+    'quantityInKg',
+    'purchaseRatePerKg',
+    'totalInvoiceAmount',
+  ],
+};
+
+const EXTRACTION_PROMPT = [
+  'You are an expert Indian GST & Mandi/Boiler fuel invoice data extraction AI.',
+  'Extract the following fields from the provided invoice (which may be a printed bill, PDF, Excel/CSV table, or handwritten Hindi/English bill photo):',
+  '',
+  '1. supplierName:',
+  '   - Name of the seller/supplier issuing the bill (NOT the buyer "RKD Furnishing Pvt. Ltd.").',
+  '   - IMPORTANT: If the supplier name at the top is missing, unclear, or only in Hindi, check the rubber stamp / seal at the bottom or the bank account holder name and use the clean English name if available (e.g., "POONIA KRISHI FARM", "SANVI ENTERPRISES", "VISHNU ENTERPRISES").',
+  '',
+  '2. invoiceNumber:',
+  '   - The Bill / Invoice / Challan / Serial number (e.g., "212", "60", "57").',
+  '',
+  '3. invoiceDate:',
+  '   - Date of the invoice formatted strictly as DD-MM-YYYY (e.g., "03-12-2026", "06-12-2026", "08-12-2026").',
+  '',
+  '4. vehicleRegistrationNumber:',
+  '   - Motor Vehicle / Truck / Tempo / Tractor registration number in uppercase with NO spaces or hyphens (e.g., "HR62A2938", "RJ10GC3299", "HR64B3331").',
+  '',
+  '5. quantityInKg:',
+  '   - Total quantity in Kilograms (Kg) as a plain number (no commas or units).',
+  '   - UNIT CONVERSION RULE: If the bill is in Quintals (1 Quintal = 100 Kg; often seen when rate is ~300-900 per quintal and qty * rate = total), multiply quantity by 100 to convert to Kg (e.g., 286 quintals -> 28600).',
+  '   - If in Metric Tons / MT / Ton (1 MT = 1000 Kg), multiply by 1000.',
+  '   - If already in Kg / KGS, return as-is (e.g., 18240, 35480).',
+  '',
+  '6. purchaseRatePerKg:',
+  '   - Rate per Kg as a plain number.',
+  '   - If rate was per Quintal, divide by 100 (e.g., 560 per quintal -> 5.6).',
+  '   - If rate was per Ton/MT, divide by 1000.',
+  '   - Verify mathematically: quantityInKg * purchaseRatePerKg should approximately equal totalInvoiceAmount (before or with tax).',
+  '',
+  '7. totalInvoiceAmount:',
+  '   - Final Total Invoice Amount (grand total / कुल योग) as a plain number without commas or currency symbols (e.g., 107616, 160160, 186270).',
+  '',
+  'Return null for any field that is genuinely not present in the document.',
+].join('\n');
+
 /**
  * Health check endpoint. Open your deployed Web App URL in a browser to verify it works.
  */
 function doGet() {
   return jsonResponse({
     status: 'ok',
-    service: 'WhatsApp MayTAPI Extractor',
+    service: 'WhatsApp MayTAPI AI Invoice Extractor',
     sheetId: CONFIG.SPREADSHEET_ID,
     tabName: CONFIG.SHEET_NAME,
     allowedNumber: CONFIG.ALLOWED_PHONE_10_DIGIT,
@@ -69,50 +132,73 @@ function doPost(e) {
 
     const payload = JSON.parse(e.postData.contents);
 
-    // Only process incoming message events
     if (payload.type !== 'message' || !payload.message) {
       return jsonResponse({ status: 'ignored', reason: 'not_a_message_event' });
     }
 
-    // Verify MayTAPI Phone ID if present
     if (payload.phone_id && String(payload.phone_id) !== String(CONFIG.MAYTAPI_PHONE_ID)) {
       return jsonResponse({ status: 'ignored', reason: 'phone_id_mismatch' });
     }
 
     const msg = payload.message;
 
-    // Ignore outgoing messages sent from the connected WhatsApp account itself
     if (msg.fromMe === true) {
       return jsonResponse({ status: 'ignored', reason: 'from_me' });
     }
 
-    // Filter strictly by the allowed Indian phone number
     const senderRaw = extractSenderRaw(payload);
     if (!isAllowedIndianNumber(senderRaw)) {
       return jsonResponse({ status: 'ignored', reason: 'unauthorized_sender', sender: senderRaw });
     }
 
-    // Deduplicate webhook retries by message ID
     if (msg.id && isDuplicateMessage(msg.id)) {
       return jsonResponse({ status: 'ignored', reason: 'duplicate_message', id: msg.id });
     }
 
     const messageText = extractMessageText(msg);
     let attachmentLink = '';
+    let extracted = emptyExtraction();
 
     if (msg.url) {
-      attachmentLink = saveAttachmentToDrive(msg.url, msg.filename, msg.mime);
+      const saved = saveAttachmentToDrive(msg.url, msg.filename, msg.mime);
+      attachmentLink = saved.url;
+
+      try {
+        extracted = extractInvoiceWithGemini(saved.blob, saved.mimeType, saved.filename, messageText);
+      } catch (aiErr) {
+        console.error('Gemini extraction error:', aiErr);
+        extracted.supplierName = 'AI Error: ' + aiErr.message;
+      }
     }
 
-    // Skip if neither text nor attachment was extracted
     if (!messageText && !attachmentLink) {
       return jsonResponse({ status: 'ignored', reason: 'empty_content' });
     }
 
-    appendToExtractorSheet(messageText, attachmentLink);
+    const now = new Date();
+    const timestamp = Utilities.formatDate(now, 'Asia/Kolkata', 'dd/MM/yyyy HH:mm:ss');
+    const uniqueId = generateUniqueId(now);
+
+    const row = [
+      timestamp,
+      uniqueId,
+      extracted.supplierName || '',
+      extracted.invoiceNumber || '',
+      extracted.invoiceDate || '',
+      extracted.vehicleRegistrationNumber || '',
+      extracted.quantityInKg !== null && extracted.quantityInKg !== undefined ? extracted.quantityInKg : '',
+      extracted.purchaseRatePerKg !== null && extracted.purchaseRatePerKg !== undefined ? extracted.purchaseRatePerKg : '',
+      extracted.totalInvoiceAmount !== null && extracted.totalInvoiceAmount !== undefined ? extracted.totalInvoiceAmount : '',
+      messageText,
+      attachmentLink,
+    ];
+
+    appendToExtractorSheet(row);
 
     return jsonResponse({
       status: 'success',
+      uniqueId: uniqueId,
+      extracted: extracted,
       message: messageText,
       attachmentLink: attachmentLink,
     });
@@ -120,6 +206,24 @@ function doPost(e) {
     console.error('doPost error:', err);
     return jsonResponse({ status: 'error', error: err.message });
   }
+}
+
+function emptyExtraction() {
+  return {
+    supplierName: '',
+    invoiceNumber: '',
+    invoiceDate: '',
+    vehicleRegistrationNumber: '',
+    quantityInKg: null,
+    purchaseRatePerKg: null,
+    totalInvoiceAmount: null,
+  };
+}
+
+function generateUniqueId(dateObj) {
+  const stamp = Utilities.formatDate(dateObj, 'Asia/Kolkata', 'yyyyMMddHHmmss');
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return 'INV-' + stamp + '-' + rand;
 }
 
 /**
@@ -152,7 +256,7 @@ function isDuplicateMessage(messageId) {
   if (cache.get(key)) {
     return true;
   }
-  cache.put(key, '1', 21600); // 6 hours
+  cache.put(key, '1', 21600);
   return false;
 }
 
@@ -182,14 +286,18 @@ function saveAttachmentToDrive(mediaUrl, originalFilename, mimeType) {
   const folder = DriveApp.getFolderById(CONFIG.DRIVE_FOLDER_ID);
   const file = folder.createFile(blob);
 
-  // Make file viewable via link so anyone opening the Google Sheet link can access it
   try {
     file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   } catch (sharingErr) {
     console.warn('Could not update sharing permissions:', sharingErr.message);
   }
 
-  return file.getUrl();
+  return {
+    url: file.getUrl(),
+    blob: blob,
+    mimeType: resolvedMime,
+    filename: filename,
+  };
 }
 
 /**
@@ -206,9 +314,173 @@ function buildFilename(originalFilename, mimeType) {
 }
 
 /**
- * Appends a row [Message, Attachment Link] to the Extractor tab safely using a script lock.
+ * Calls Gemini AI to extract structured invoice fields from Image, PDF, Excel (.xlsx), or CSV.
  */
-function appendToExtractorSheet(messageText, attachmentLink) {
+function extractInvoiceWithGemini(blob, mimeType, filename, captionText) {
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  const lowerName = String(filename || '').toLowerCase();
+  const parts = [];
+
+  let prompt = EXTRACTION_PROMPT;
+  if (captionText) {
+    prompt += '\n\nAdditional WhatsApp caption from sender: ' + captionText;
+  }
+
+  if (cleanMime.indexOf('image/') === 0 || cleanMime === 'application/pdf') {
+    parts.push({ text: prompt });
+    parts.push({
+      inline_data: {
+        mime_type: cleanMime,
+        data: Utilities.base64Encode(blob.getBytes()),
+      },
+    });
+  } else if (
+    cleanMime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+    lowerName.endsWith('.xlsx')
+  ) {
+    const excelText = parseXlsxToText(blob);
+    parts.push({ text: prompt + '\n\nExcel File Content:\n' + excelText });
+  } else if (cleanMime === 'text/csv' || cleanMime === 'text/plain' || lowerName.endsWith('.csv') || lowerName.endsWith('.txt')) {
+    parts.push({ text: prompt + '\n\nFile Content:\n' + blob.getDataAsString() });
+  } else {
+    throw new Error('Unsupported file type for AI extraction: ' + cleanMime);
+  }
+
+  const requestBody = {
+    contents: [{ parts: parts }],
+    generationConfig: {
+      temperature: 0,
+      responseMimeType: 'application/json',
+      responseSchema: INVOICE_RESPONSE_SCHEMA,
+    },
+  };
+
+  try {
+    return callGeminiModel(CONFIG.GEMINI_PRIMARY_MODEL, requestBody);
+  } catch (primaryErr) {
+    console.warn('Primary model failed, falling back to ' + CONFIG.GEMINI_FALLBACK_MODEL + ':', primaryErr.message);
+    return callGeminiModel(CONFIG.GEMINI_FALLBACK_MODEL, requestBody);
+  }
+}
+
+/**
+ * Executes Gemini generateContent API call and parses JSON output.
+ */
+function callGeminiModel(modelName, requestBody) {
+  const apiKey =
+    PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY') ||
+    CONFIG.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'PASTE_YOUR_GEMINI_API_KEY_HERE') {
+    throw new Error('GEMINI_API_KEY is not set in CONFIG or Script Properties.');
+  }
+
+  const url =
+    'https://generativelanguage.googleapis.com/v1beta/models/' +
+    modelName +
+    ':generateContent?key=' +
+    encodeURIComponent(apiKey);
+
+  const res = UrlFetchApp.fetch(url, {
+    method: 'post',
+    contentType: 'application/json',
+    payload: JSON.stringify(requestBody),
+    muteHttpExceptions: true,
+  });
+
+  const code = res.getResponseCode();
+  const bodyText = res.getContentText();
+  if (code !== 200) {
+    throw new Error('Gemini HTTP ' + code + ': ' + bodyText.slice(0, 300));
+  }
+
+  const json = JSON.parse(bodyText);
+  const text =
+    json.candidates &&
+    json.candidates[0] &&
+    json.candidates[0].content &&
+    json.candidates[0].content.parts &&
+    json.candidates[0].content.parts[0] &&
+    json.candidates[0].content.parts[0].text;
+
+  if (!text) {
+    throw new Error('Empty response from Gemini');
+  }
+
+  return JSON.parse(text);
+}
+
+/**
+ * Pure Apps Script .xlsx parser using Utilities.unzip + XmlService (no extra Drive API needed).
+ */
+function parseXlsxToText(blob) {
+  const zipBlob = blob.setContentType('application/zip');
+  const entries = Utilities.unzip(zipBlob);
+  const entryMap = {};
+  for (let i = 0; i < entries.length; i++) {
+    entryMap[entries[i].getName()] = entries[i];
+  }
+
+  const sharedStrings = [];
+  if (entryMap['xl/sharedStrings.xml']) {
+    const ssDoc = XmlService.parse(entryMap['xl/sharedStrings.xml'].getDataAsString());
+    const siNodes = ssDoc.getRootElement().getChildren();
+    for (let i = 0; i < siNodes.length; i++) {
+      sharedStrings.push(extractXmlText(siNodes[i]));
+    }
+  }
+
+  const sheetNames = Object.keys(entryMap)
+    .filter(function (n) { return n.indexOf('xl/worksheets/sheet') === 0 && n.endsWith('.xml'); })
+    .sort();
+
+  const lines = [];
+  for (let s = 0; s < sheetNames.length; s++) {
+    lines.push('--- Sheet: ' + sheetNames[s] + ' ---');
+    const sheetDoc = XmlService.parse(entryMap[sheetNames[s]].getDataAsString());
+    const ns = sheetDoc.getRootElement().getNamespace();
+    const sheetData = sheetDoc.getRootElement().getChild('sheetData', ns);
+    if (!sheetData) continue;
+
+    const rows = sheetData.getChildren('row', ns);
+    for (let r = 0; r < rows.length; r++) {
+      const cells = rows[r].getChildren('c', ns);
+      const rowVals = [];
+      for (let c = 0; c < cells.length; c++) {
+        const cell = cells[c];
+        const typeAttr = cell.getAttribute('t');
+        const cellType = typeAttr ? typeAttr.getValue() : '';
+        const vNode = cell.getChild('v', ns);
+        let val = vNode ? vNode.getText() : '';
+        if (cellType === 's' && val !== '') {
+          val = sharedStrings[parseInt(val, 10)] || '';
+        } else if (cellType === 'inlineStr') {
+          const isNode = cell.getChild('is', ns);
+          val = isNode ? extractXmlText(isNode) : '';
+        }
+        rowVals.push(val);
+      }
+      if (rowVals.join('').trim() !== '') {
+        lines.push(rowVals.join(' | '));
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function extractXmlText(node) {
+  let out = node.getText() || '';
+  const children = node.getChildren();
+  for (let i = 0; i < children.length; i++) {
+    out += extractXmlText(children[i]);
+  }
+  return out;
+}
+
+/**
+ * Appends a row to the Extractor tab safely using a script lock.
+ */
+function appendToExtractorSheet(rowValues) {
   const lock = LockService.getScriptLock();
   lock.waitLock(15000);
   try {
@@ -217,7 +489,7 @@ function appendToExtractorSheet(messageText, attachmentLink) {
     if (!sheet) {
       throw new Error('Sheet tab not found: ' + CONFIG.SHEET_NAME);
     }
-    sheet.appendRow([messageText, attachmentLink]);
+    sheet.appendRow(rowValues);
   } finally {
     lock.releaseLock();
   }
@@ -233,8 +505,7 @@ function jsonResponse(obj) {
 }
 
 /**
- * Run this once from the Apps Script editor (after setting CONFIG.WEB_APP_URL)
- * to register your deployed Web App URL with MayTAPI.
+ * Run this from the Apps Script editor if you ever need to re-register the MayTAPI webhook.
  */
 function setMaytapiWebhook() {
   if (!CONFIG.WEB_APP_URL || CONFIG.WEB_APP_URL.indexOf('https://script.google.com/') !== 0) {
@@ -261,10 +532,22 @@ function setMaytapiWebhook() {
 }
 
 /**
- * Run this from the Apps Script editor to test Google Sheet & Drive access
- * before sending a real WhatsApp message.
+ * Run this from the Apps Script editor to test Sheet append with all 11 columns.
  */
 function testExtraction() {
-  appendToExtractorSheet('Test message from Apps Script', 'https://drive.google.com/drive/folders/' + CONFIG.DRIVE_FOLDER_ID);
+  const now = new Date();
+  appendToExtractorSheet([
+    Utilities.formatDate(now, 'Asia/Kolkata', 'dd/MM/yyyy HH:mm:ss'),
+    generateUniqueId(now),
+    'TEST SUPPLIER',
+    'TEST-001',
+    '11-12-2026',
+    'HR62A2938',
+    18240,
+    5.9,
+    107616,
+    'Test message from Apps Script',
+    'https://drive.google.com/drive/folders/' + CONFIG.DRIVE_FOLDER_ID,
+  ]);
   Logger.log('Test row added to ' + CONFIG.SHEET_NAME);
 }
