@@ -21,8 +21,8 @@ const CONFIG = {
 
   // Gemini AI configuration (set your key here in Apps Script or via Script Properties: GEMINI_API_KEY)
   GEMINI_API_KEY: 'PASTE_YOUR_GEMINI_API_KEY_HERE',
-  GEMINI_PRIMARY_MODEL: 'gemini-2.5-pro',
-  GEMINI_FALLBACK_MODEL: 'gemini-2.5-flash',
+  GEMINI_PRIMARY_MODEL: 'gemini-3.8-flash',
+  GEMINI_FALLBACK_MODEL: 'gemini-flash-latest',
 
   // Deployed Apps Script Web App URL
   WEB_APP_URL: 'https://script.google.com/macros/s/AKfycbzJB_5-pzHMbo_QVwIX2i-X6c-Vp7UgVJeJRK2wcNHtyKn9QL5hfPNVtLXPFTG5854euA/exec',
